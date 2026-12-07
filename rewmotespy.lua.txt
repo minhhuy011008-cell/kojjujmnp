@@ -20,8 +20,7 @@ _G.DeltaSpyProLoaded = true
 
 local State = {
 	Enabled = true,
-	Freeze = false,
-	Mode = "OUT", -- "OUT", "ALL", "IN"
+	Mode = "OUT", -- Mặc định chỉ bắt OUT để không đứng lúc server trả kết quả random
 	Logs = {},
 	Selected = nil,
 	Excluded = {},
@@ -29,8 +28,21 @@ local State = {
 	BlockedObjs = setmetatable({}, { __mode = "k" }),
 	Search = "",
 	DirtyUI = false,
-	ConsolePrint = true,
+	LastLogTick = 0,
+	MaxLogsPerSec = 60,
+	SecCount = 0,
+	SecWindow = os.clock(),
 }
+
+local function canRecordNow()
+	local now = os.clock()
+	if now - State.SecWindow >= 1 then
+		State.SecWindow = now
+		State.SecCount = 0
+	end
+	State.SecCount += 1
+	return State.SecCount <= State.MaxLogsPerSec
+end
 
 local function isBlocked(rem)
 	if typeof(rem) ~= "Instance" then return false end
@@ -52,96 +64,16 @@ local function allowDir(dir)
 	return State.Mode == dir
 end
 
--- ================= SERIALIZER CHUẨN LUA =================
-local function serialize(val, depth, indent, seen)
-	depth = depth or 0
-	indent = indent or 0
-	seen = seen or {}
-	local pad = string.rep("\t", indent)
-	local inner = string.rep("\t", indent + 1)
-	local t = typeof(val)
-
-	if t == "string" then
-		return string.format("%q", val)
-	elseif t == "number" or t == "boolean" then
-		return tostring(val)
-	elseif t == "nil" then
-		return "nil"
-	elseif t == "Vector3" then
-		return string.format("Vector3.new(%s, %s, %s)", tostring(val.X), tostring(val.Y), tostring(val.Z))
-	elseif t == "Vector2" then
-		return string.format("Vector2.new(%s, %s)", tostring(val.X), tostring(val.Y))
-	elseif t == "CFrame" then
-		local c = { val:GetComponents() }
-		for i, v in ipairs(c) do c[i] = tostring(v) end
-		return "CFrame.new(" .. table.concat(c, ", ") .. ")"
-	elseif t == "Color3" then
-		return string.format("Color3.fromRGB(%d, %d, %d)", math.floor(val.R * 255 + 0.5), math.floor(val.G * 255 + 0.5), math.floor(val.B * 255 + 0.5))
-	elseif t == "UDim2" then
-		return string.format("UDim2.new(%s, %s, %s, %s)", tostring(val.X.Scale), tostring(val.X.Offset), tostring(val.Y.Scale), tostring(val.Y.Offset))
-	elseif t == "UDim" then
-		return string.format("UDim.new(%s, %s)", tostring(val.Scale), tostring(val.Offset))
-	elseif t == "EnumItem" then
-		return tostring(val)
-	elseif t == "Instance" then
-		local ok, full = pcall(function() return val:GetFullName() end)
-		if ok and type(full) == "string" and full ~= "" then
-			local parts = {}
-			for p in string.gmatch(full, "[^%.]+") do
-				table.insert(parts, p)
-			end
-			if #parts > 0 then
-				if parts[1] == "Workspace" then
-					local expr = "workspace"
-					for i = 2, #parts do
-						expr = string.format("%s:FindFirstChild(%q)", expr, parts[i])
-					end
-					return expr
-				end
-				local expr = string.format("game:GetService(%q)", parts[1])
-				for i = 2, #parts do
-					expr = string.format("%s:FindFirstChild(%q)", expr, parts[i])
-				end
-				return expr
-			end
-		end
-		return "nil"
-	elseif t == "table" then
-		if depth >= 4 or seen[val] then return "{}" end
-		seen[val] = true
-		local lines = {}
-		local count = 0
-		local isArr = (#val > 0)
-		for k, v in pairs(val) do
-			count += 1
-			if count > 40 then
-				table.insert(lines, inner .. "-- ...")
-				break
-			end
-			local vStr = serialize(v, depth + 1, indent + 1, seen)
-			if isArr and type(k) == "number" then
-				table.insert(lines, inner .. vStr)
-			elseif type(k) == "string" then
-				if k:match("^[%a_][%w_]*$") then
-					table.insert(lines, string.format("%s%s = %s", inner, k, vStr))
-				else
-					table.insert(lines, string.format("%s[%q] = %s", inner, k, vStr))
-				end
-			else
-				table.insert(lines, string.format("%s[%s] = %s", inner, serialize(k, depth + 1, 0, seen), vStr))
-			end
-		end
-		seen[val] = nil
-		if #lines == 0 then return "{}" end
-		return "{\n" .. table.concat(lines, ",\n") .. "\n" .. pad .. "}"
-	end
-
-	return string.format("%q", tostring(val))
+-- ================= SERIALIZER NHẸ, CHỐNG ĐỨNG =================
+local function safeFullName(inst)
+	if typeof(inst) ~= "Instance" then return "nil" end
+	local ok, full = pcall(function() return inst:GetFullName() end)
+	return (ok and type(full) == "string" and full ~= "") and full or inst.Name
 end
 
-local function getRemotePath(remote)
-	local ok, full = pcall(function() return remote:GetFullName() end)
-	if not ok or type(full) ~= "string" or full == "" then return "nil" end
+local function pathToLuaExpr(inst)
+	local full = safeFullName(inst)
+	if full == "nil" then return "nil" end
 	local parts = {}
 	for p in string.gmatch(full, "[^%.]+") do
 		table.insert(parts, p)
@@ -161,18 +93,73 @@ local function getRemotePath(remote)
 	return expr
 end
 
-local function getFullHierarchy(inst)
-	local ok, full = pcall(function() return inst:GetFullName() end)
-	return (ok and type(full) == "string") and full or tostring(inst)
+local function serialize(val, depth, indent, seen)
+	depth = depth or 0
+	indent = indent or 0
+	seen = seen or {}
+	if depth > 2 then return "{...}" end
+
+	local pad = string.rep("\t", indent)
+	local inner = string.rep("\t", indent + 1)
+	local t = typeof(val)
+
+	if t == "string" then
+		if #val > 120 then
+			return string.format("%q", string.sub(val, 1, 120) .. "...")
+		end
+		return string.format("%q", val)
+	elseif t == "number" or t == "boolean" then
+		return tostring(val)
+	elseif t == "nil" then
+		return "nil"
+	elseif t == "Vector3" then
+		return string.format("Vector3.new(%.2f, %.2f, %.2f)", val.X, val.Y, val.Z)
+	elseif t == "Vector2" then
+		return string.format("Vector2.new(%.2f, %.2f)", val.X, val.Y)
+	elseif t == "CFrame" then
+		local pos = val.Position
+		return string.format("CFrame.new(%.2f, %.2f, %.2f)", pos.X, pos.Y, pos.Z)
+	elseif t == "EnumItem" then
+		return tostring(val)
+	elseif t == "Instance" then
+		return pathToLuaExpr(val)
+	elseif t == "table" then
+		if seen[val] then return "{<cycle>}" end
+		seen[val] = true
+		local lines = {}
+		local count = 0
+		for k, v in pairs(val) do
+			count += 1
+			if count > 12 then
+				table.insert(lines, inner .. "-- ...")
+				break
+			end
+			local vStr = serialize(v, depth + 1, indent + 1, seen)
+			if type(k) == "string" and k:match("^[%a_][%w_]*$") then
+				table.insert(lines, string.format("%s%s = %s", inner, k, vStr))
+			else
+				table.insert(lines, string.format("%s[%s] = %s", inner, serialize(k, depth + 1, 0, seen), vStr))
+			end
+		end
+		seen[val] = nil
+		if #lines == 0 then return "{}" end
+		return "{\n" .. table.concat(lines, ",\n") .. "\n" .. pad .. "}"
+	end
+
+	return string.format("%q", tostring(val))
 end
 
 local function generateScript(remote, method, args)
-	local path = getRemotePath(remote)
+	local path = pathToLuaExpr(remote)
 	local callMethod = (method == "InvokeServer") and "InvokeServer" or "FireServer"
 	if args and #args > 0 then
 		local argLines = {}
-		for i = 1, #args do
+		local maxArgs = math.min(#args, 8)
+		for i = 1, maxArgs do
 			table.insert(argLines, "\t" .. serialize(args[i], 0, 1))
+		end
+		if #args > maxArgs then
+			table.insert(argLines, "\t-- ... còn thêm tham số")
 		end
 		return string.format(
 			"local args = {\n%s\n}\n\n%s:%s(unpack(args))",
@@ -192,53 +179,56 @@ local function copyToClipboard(txt)
 	return false
 end
 
--- ================= GHI LOG + IN CONSOLE =================
-local logRemote
-do
-	logRemote = function(dir, remote, method, args)
-		if not State.Enabled then return end
-		if typeof(remote) ~= "Instance" then return end
-		if not allowDir(dir) then return end
+-- ================= GHI LOG AN TOÀN =================
+local function recordLog(dir, remote, method, scriptText)
+	if not State.Enabled then return end
+	if not allowDir(dir) then return end
+	if not canRecordNow() then return end
 
-		local name = remote.Name
-		if State.Excluded[name] then return end
+	local name = tostring(remote.Name)
+	if State.Excluded[name] then return end
 
-		local scriptText = generateScript(remote, method, args)
-		local fullPath = getFullHierarchy(remote)
-
-		if State.ConsolePrint then
-			print(string.format("[DeltaSpy %s] %s (%s)\n%s", dir, name, fullPath, scriptText))
-		end
-
-		local last = State.Logs[#State.Logs]
-		if last and last.name == name and last.dir == dir and last.scriptText == scriptText then
-			last.count += 1
-			State.DirtyUI = true
-			return
-		end
-
-		table.insert(State.Logs, {
-			dir = dir,
-			name = name,
-			remote = remote,
-			method = method,
-			scriptText = scriptText,
-			count = 1,
-		})
-
-		if #State.Logs > 250 then
-			table.remove(State.Logs, 1)
-			if State.Selected then
-				State.Selected -= 1
-				if State.Selected < 1 then State.Selected = nil end
-			end
-		end
-
+	local last = State.Logs[#State.Logs]
+	if last and last.name == name and last.dir == dir and last.scriptText == scriptText then
+		last.count += 1
 		State.DirtyUI = true
+		return
+	end
+
+	table.insert(State.Logs, {
+		dir = dir,
+		name = name,
+		remote = remote,
+		method = method,
+		scriptText = scriptText,
+		count = 1,
+	})
+
+	if #State.Logs > 150 then
+		table.remove(State.Logs, 1)
+		if State.Selected then
+			State.Selected -= 1
+			if State.Selected < 1 then State.Selected = nil end
+		end
+	end
+
+	State.DirtyUI = true
+end
+
+local function onOutCall(remote, method, args)
+	if not State.Enabled or not allowDir("OUT") then return end
+	if typeof(remote) ~= "Instance" then return end
+	if State.Excluded[remote.Name] then return end
+
+	-- Chạy nhẹ, không sinh thread tràn lan khi bấm random
+	local ok, scriptText = pcall(generateScript, remote, method, args)
+	if ok and type(scriptText) == "string" then
+		recordLog("OUT", remote, method, scriptText)
+		print("[OUT] " .. safeFullName(remote) .. " | " .. method)
 	end
 end
 
--- ================= HOOK SỚM NGAY KHI VÀO GAME =================
+-- ================= HOOK SỚM (CHỈ BẮT OUT) =================
 if type(fnHookMeta) == "function" and type(fnGetNamecall) == "function" then
 	pcall(function()
 		local oldNamecall
@@ -250,8 +240,7 @@ if type(fnHookMeta) == "function" and type(fnGetNamecall) == "function" then
 						if isBlocked(self) then
 							return nil
 						end
-						local args = { ... }
-						task.spawn(logRemote, "OUT", self, method, args)
+						onOutCall(self, method, { ... })
 					end
 				end
 			end
@@ -270,8 +259,7 @@ if type(fnHookFunc) == "function" then
 					if isBlocked(self) then
 						return nil
 					end
-					local args = { ... }
-					task.spawn(logRemote, "OUT", self, "FireServer", args)
+					onOutCall(self, "FireServer", { ... })
 				end
 			end
 			return oldFire(self, ...)
@@ -288,8 +276,7 @@ if type(fnHookFunc) == "function" then
 					if isBlocked(self) then
 						return nil
 					end
-					local args = { ... }
-					task.spawn(logRemote, "OUT", self, "InvokeServer", args)
+					onOutCall(self, "InvokeServer", { ... })
 				end
 			end
 			return oldInvoke(self, ...)
@@ -298,41 +285,42 @@ if type(fnHookFunc) == "function" then
 	end)
 end
 
--- ================= GIAO DIỆN KHÔNG CHẶN KHI VÀO GAME =================
-task.spawn(function()
-	local function getPlayerGuiSafe()
-		local lp = Players.LocalPlayer
-		if not lp then return nil end
-		local pg = lp:FindFirstChildOfClass("PlayerGui")
-		if pg then return pg end
-		local ok, res = pcall(function()
-			return lp:WaitForChild("PlayerGui", 3)
-		end)
-		return ok and res or nil
-	end
-
-	local function attachGui(guiObj)
-		local pg = getPlayerGuiSafe()
-		if pg then
-			local ok1 = pcall(function() guiObj.Parent = pg end)
-			if ok1 and guiObj.Parent == pg then return end
+-- ================= IN WORKSPACE & CLIENT KHI CẦN =================
+local function printWorkspaceAndClient()
+	local lp = Players.LocalPlayer
+	print("=== CLIENT INFO ===")
+	print("Player:", lp and lp.Name or "nil", "| UserId:", lp and lp.UserId or "nil")
+	print("=== WORKSPACE TOP CHILDREN ===")
+	for _, child in ipairs(workspace:GetChildren()) do
+		local extra = ""
+		if child:IsA("Model") and child.PrimaryPart then
+			extra = string.format(" (%.1f, %.1f, %.1f)", child.PrimaryPart.Position.X, child.PrimaryPart.Position.Y, child.PrimaryPart.Position.Z)
+		elseif child:IsA("BasePart") then
+			extra = string.format(" (%.1f, %.1f, %.1f)", child.Position.X, child.Position.Y, child.Position.Z)
 		end
-		pcall(function() guiObj.Parent = CoreGui end)
+		print(" -", child.Name, "[" .. child.ClassName .. "]" .. extra)
+	end
+end
+
+-- ================= GIAO DIỆN GỌN, MẶC ĐỊNH THU GỌN =================
+task.spawn(function()
+	local function getGuiParent()
+		local lp = Players.LocalPlayer
+		local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+		if pg then return pg end
+		return CoreGui
 	end
 
-	for _, parentObj in ipairs({ CoreGui }) do
-		pcall(function()
-			local old = parentObj:FindFirstChild("DeltaSpyProUI")
-			if old then old:Destroy() end
-		end)
-	end
-	local pgInit = getPlayerGuiSafe()
-	if pgInit then
-		pcall(function()
-			local old = pgInit:FindFirstChild("DeltaSpyProUI")
-			if old then old:Destroy() end
-		end)
-	end
+	pcall(function()
+		local oldCore = CoreGui:FindFirstChild("DeltaSpyProUI")
+		if oldCore then oldCore:Destroy() end
+		local lp = Players.LocalPlayer
+		local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+		if pg then
+			local oldPg = pg:FindFirstChild("DeltaSpyProUI")
+			if oldPg then oldPg:Destroy() end
+		end
+	end)
 
 	local sg = Instance.new("ScreenGui")
 	sg.Name = "DeltaSpyProUI"
@@ -340,7 +328,7 @@ task.spawn(function()
 	sg.DisplayOrder = 999999
 	sg.IgnoreGuiInset = true
 	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	attachGui(sg)
+	pcall(function() sg.Parent = getGuiParent() end)
 	_G.DeltaSpyProGui = sg
 
 	local floatBtn = Instance.new("TextButton")
@@ -364,7 +352,7 @@ task.spawn(function()
 	local leftW = math.clamp(math.floor(winW * 0.32), 148, 195)
 
 	local main = Instance.new("Frame")
-	main.Visible = false -- Ẩn sẵn lúc mới vào game để không che/đơ khi tải
+	main.Visible = false
 	main.Size = UDim2.new(0, winW, 0, winH)
 	main.Position = UDim2.new(0.5, -math.floor(winW / 2), 0.5, -math.floor(winH / 2) + 8)
 	main.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
@@ -412,15 +400,14 @@ task.spawn(function()
 	local rightAreaW = winW - rightAreaX - 8
 	local topBtnAreaW = winW - leftW - 34
 	local gap = 4
-	local bw = math.floor((topBtnAreaW - gap * 4) / 5)
+	local bw = math.floor((topBtnAreaW - gap * 3) / 4)
 	local bx = leftW + 4
 
-	local toggleBtn    = topBtn("ON",       bx,                  bw, Color3.fromRGB(32, 110, 64))
-	local freezeBtn    = topBtn("FRZ: OFF", bx + (bw + gap) * 1, bw, Color3.fromRGB(62, 56, 82))
-	local modeBtn      = topBtn("OUT ONLY", bx + (bw + gap) * 2, bw, Color3.fromRGB(40, 68, 104))
-	local clearAllBtn  = topBtn("CLEAR",    bx + (bw + gap) * 3, bw, Color3.fromRGB(55, 50, 64))
-	local unexcludeBtn = topBtn("RESET",    bx + (bw + gap) * 4, bw, Color3.fromRGB(50, 56, 68))
-	local minBtn       = topBtn("X",        winW - 24,           20, Color3.fromRGB(120, 40, 46))
+	local toggleBtn    = topBtn("ON",      bx,                  bw, Color3.fromRGB(32, 110, 64))
+	local printWsBtn   = topBtn("WS LOG",  bx + (bw + gap) * 1, bw, Color3.fromRGB(40, 68, 104))
+	local clearAllBtn  = topBtn("CLEAR",   bx + (bw + gap) * 2, bw, Color3.fromRGB(55, 50, 64))
+	local unexcludeBtn = topBtn("RESET",   bx + (bw + gap) * 3, bw, Color3.fromRGB(50, 56, 68))
+	local minBtn       = topBtn("X",       winW - 24,           20, Color3.fromRGB(120, 40, 46))
 
 	local searchH = 22
 	local searchBox = Instance.new("TextBox")
@@ -478,7 +465,7 @@ task.spawn(function()
 	codeBox.Position = UDim2.new(0, 5, 0, 5)
 	codeBox.AutomaticSize = Enum.AutomaticSize.Y
 	codeBox.BackgroundTransparency = 1
-	codeBox.Text = "-- Bấm SPY để xem remote đã bắt từ lúc vào game. Log cũng được in ra Console."
+	codeBox.Text = "-- Chế độ bắt OUT gọn nhẹ, không khóa frame khi random."
 	codeBox.TextColor3 = Color3.fromRGB(145, 238, 185)
 	codeBox.Font = Enum.Font.Code
 	codeBox.TextSize = 11
@@ -555,14 +542,14 @@ task.spawn(function()
 						or (blk and Color3.fromRGB(56, 22, 26) or Color3.fromRGB(22, 26, 33))
 					itemBtn.BorderColor3 = blk
 						and Color3.fromRGB(190, 65, 75)
-						or ((entry.dir == "OUT") and Color3.fromRGB(48, 120, 82) or Color3.fromRGB(70, 85, 110))
+						or Color3.fromRGB(48, 120, 82)
 					itemBtn.BorderSizePixel = 1
 					local badge = (entry.count > 1) and (" (" .. entry.count .. ")") or ""
-					local prefix = blk and "[BLK]" or ("[" .. entry.dir .. "]")
+					local prefix = blk and "[BLK]" or "[OUT]"
 					itemBtn.Text = string.format(" %s %s%s", prefix, entry.name, badge)
 					itemBtn.TextColor3 = blk
 						and Color3.fromRGB(255, 155, 165)
-						or ((entry.dir == "OUT") and Color3.fromRGB(140, 235, 180) or Color3.fromRGB(185, 205, 235))
+						or Color3.fromRGB(140, 235, 180)
 					itemBtn.Font = Enum.Font.Code
 					itemBtn.TextSize = 10
 					itemBtn.TextXAlignment = Enum.TextXAlignment.Left
@@ -588,22 +575,9 @@ task.spawn(function()
 				State.DirtyUI = false
 				pcall(refreshUI)
 			end
-			task.wait(0.2)
+			task.wait(0.25)
 		end
 	end)
-
-	local function setFreeze(active)
-		State.Freeze = active
-		if active then
-			freezeBtn.Text = "FRZ: ON"
-			freezeBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 55)
-			statusBox.Text = "FRZ ON (No Lag)"
-		else
-			freezeBtn.Text = "FRZ: OFF"
-			freezeBtn.BackgroundColor3 = Color3.fromRGB(62, 56, 82)
-			statusBox.Text = "FRZ OFF"
-		end
-	end
 
 	toggleBtn.MouseButton1Click:Connect(function()
 		State.Enabled = not State.Enabled
@@ -611,23 +585,9 @@ task.spawn(function()
 		toggleBtn.BackgroundColor3 = State.Enabled and Color3.fromRGB(32, 110, 64) or Color3.fromRGB(140, 50, 50)
 	end)
 
-	freezeBtn.MouseButton1Click:Connect(function()
-		setFreeze(not State.Freeze)
-	end)
-
-	modeBtn.MouseButton1Click:Connect(function()
-		if State.Mode == "OUT" then
-			State.Mode = "ALL"
-			modeBtn.Text = "OUT + IN"
-		elseif State.Mode == "ALL" then
-			State.Mode = "IN"
-			modeBtn.Text = "IN ONLY"
-		else
-			State.Mode = "OUT"
-			modeBtn.Text = "OUT ONLY"
-		end
-		statusBox.Text = "Mode: " .. State.Mode
-		State.DirtyUI = true
+	printWsBtn.MouseButton1Click:Connect(function()
+		printWorkspaceAndClient()
+		statusBox.Text = "Đã in WS/Client"
 	end)
 
 	clearAllBtn.MouseButton1Click:Connect(function()
@@ -656,7 +616,7 @@ task.spawn(function()
 
 	copyRemoteBtn.MouseButton1Click:Connect(function()
 		local sel = State.Selected and State.Logs[State.Selected]
-		if sel and copyToClipboard(getRemotePath(sel.remote)) then
+		if sel and copyToClipboard(pathToLuaExpr(sel.remote)) then
 			statusBox.Text = "Copied Path!"
 		end
 	end)
@@ -723,26 +683,5 @@ task.spawn(function()
 		end
 	end)
 
-	statusBox.Text = "Delta Ready"
-end)
-
--- ================= HOOK GÓI IN (CHỈ KHI CẦN) =================
-task.spawn(function()
-	local hookedIn = setmetatable({}, { __mode = "k" })
-	local function attachIn(obj)
-		if hookedIn[obj] then return end
-		if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") then
-			hookedIn[obj] = true
-			obj.OnClientEvent:Connect(function(...)
-				logRemote("IN", obj, "OnClientEvent", { ... })
-			end)
-		end
-	end
-
-	pcall(function()
-		for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
-			attachIn(v)
-		end
-		ReplicatedStorage.DescendantAdded:Connect(attachIn)
-	end)
+	statusBox.Text = "Ready (No Freeze)"
 end)
